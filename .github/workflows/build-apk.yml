@@ -1,0 +1,165 @@
+# Builds the Android app (APK) for «ميزانيتي» from index.html in this repo.
+# Runs by itself when index.html changes, or by hand from the Actions tab.
+# Needs one secret: MIZANIYA_KEYSTORE (the signing key, base64 text).
+name: Build Mizaniya APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, android-app]
+    paths:
+      - 'index.html'
+      - 'icon-512.png'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mizaniya-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      APP_ID: com.abdulrahim.mizaniya
+      APP_NAME: ميزانيتي
+      APP_VERSION: '2.1'
+      KS_ALIAS: mizaniya
+      KS_PASS: mizaniya-local-key
+      BG: '#1b1f2a'
+    steps:
+      - name: Get the files
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Restore the signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.MIZANIYA_KEYSTORE }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::The MIZANIYA_KEYSTORE secret is missing. Add it in Settings > Secrets and variables > Actions, then run again."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/mizaniya.jks"
+          keytool -list -keystore "$RUNNER_TEMP/mizaniya.jks" -storepass "$KS_PASS" -alias "$KS_ALIAS" > /dev/null
+
+      - name: Create the Android project
+        run: |
+          rm -rf app && mkdir -p app/www
+          cp index.html icon-192.png icon-512.png manifest.webmanifest app/www/
+          cd app
+          cat > package.json <<'JSON'
+          {
+            "name": "mizaniya",
+            "version": "2.1.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/core": "7.6.11",
+              "@capacitor/cli": "7.6.11",
+              "@capacitor/android": "7.6.11",
+              "@capacitor/filesystem": "7.1.9",
+              "@capacitor/share": "7.0.4",
+              "@capacitor/app": "7.1.2"
+            }
+          }
+          JSON
+          cat > capacitor.config.json <<JSON
+          {
+            "appId": "$APP_ID",
+            "appName": "$APP_NAME",
+            "webDir": "www",
+            "android": { "adjustMarginsForEdgeToEdge": "force", "backgroundColor": "$BG" }
+          }
+          JSON
+          npm install --no-audit --no-fund
+          npx cap add android
+
+      - name: App icon, colors and version
+        run: |
+          cd app/android
+          python3 -m pip install --quiet pillow
+          python3 - <<'PY'
+          import os, glob
+          from PIL import Image, ImageDraw
+          bg = os.environ['BG']
+          res = 'app/src/main/res'
+          src = Image.open('../../icon-512.png').convert('RGBA')
+          legacy = {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}
+          for d, s in legacy.items():
+              folder = f'{res}/mipmap-{d}'
+              os.makedirs(folder, exist_ok=True)
+              im = src.resize((s, s), Image.LANCZOS)
+              im.save(f'{folder}/ic_launcher.png')
+              mask = Image.new('L', (s * 4, s * 4), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, s * 4 - 1, s * 4 - 1), fill=255)
+              r = im.copy(); r.putalpha(mask.resize((s, s), Image.LANCZOS))
+              r.save(f'{folder}/ic_launcher_round.png')
+              fg = src.resize((s * 9 // 4, s * 9 // 4), Image.LANCZOS)
+              fg.save(f'{folder}/ic_launcher_foreground.png')
+          # launcher background colour = icon's own average colour
+          px = src.resize((1, 1), Image.LANCZOS).getpixel((0, 0))
+          with open(f'{res}/values/ic_launcher_background.xml', 'w') as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#%02X%02X%02X</color>\n</resources>\n' % px[:3])
+          # plain dark splash instead of the default one
+          for p in glob.glob(f'{res}/drawable*/splash.png'):
+              os.remove(p)
+          with open(f'{res}/drawable/splash.xml', 'w') as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">\n    <solid android:color="%s"/>\n</shape>\n' % bg)
+          with open(f'{res}/values/mizaniya_colors.xml', 'w') as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="mizaniya_bg">%s</color>\n</resources>\n' % bg)
+          st = open(f'{res}/values/styles.xml').read()
+          st = st.replace('<item name="android:background">@null</item>',
+                          '<item name="android:background">@null</item>\n        <item name="android:windowBackground">@color/mizaniya_bg</item>\n        <item name="android:windowLightStatusBar">false</item>', 1)
+          st = st.replace('<item name="android:background">@drawable/splash</item>',
+                          '<item name="android:background">@drawable/splash</item>\n        <item name="windowSplashScreenBackground">@color/mizaniya_bg</item>', 1)
+          open(f'{res}/values/styles.xml', 'w').write(st)
+          assert 'mizaniya_bg' in st, 'styles.xml not patched'
+          PY
+          CODE=$(( $(date +%s) / 60 ))
+          sed -i -E "s/versionCode [0-9]+/versionCode $CODE/; s/versionName \"[^\"]*\"/versionName \"$APP_VERSION.$GITHUB_RUN_NUMBER\"/" app/build.gradle
+          grep -E "applicationId|versionCode|versionName" app/build.gradle
+          cd .. && npx cap sync android
+
+      - name: Build the APK
+        run: |
+          cd app/android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Sign the APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          IN=app/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          OUT="mizaniya-$APP_VERSION.$GITHUB_RUN_NUMBER.apk"
+          "$BT/zipalign" -p -f 4 "$IN" aligned.apk
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/mizaniya.jks" --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" --out "$OUT" aligned.apk
+          "$BT/apksigner" verify --print-certs "$OUT" | head -3
+          echo "APK=$OUT" >> "$GITHUB_ENV"
+
+      - name: Keep the APK in this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: mizaniya-apk
+          path: ${{ env.APK }}
+
+      - name: Publish it as a release (easy download on the phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$APP_VERSION.$GITHUB_RUN_NUMBER"
+          gh release create "$TAG" "$APK" --title "ميزانيتي $APP_VERSION.$GITHUB_RUN_NUMBER" \
+            --notes "نزّل ملف APK من هنا وثبّته على الجوال. التحديث يحفظ بياناتك." --latest
