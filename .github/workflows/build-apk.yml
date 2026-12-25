@@ -50,10 +50,13 @@ jobs:
           KEYSTORE_B64: ${{ secrets.MIZANIYA_KEYSTORE }}
         run: |
           if [ -z "$KEYSTORE_B64" ]; then
-            echo "::error::The MIZANIYA_KEYSTORE secret is missing. Add it in Settings > Secrets and variables > Actions, then run again."
-            exit 1
+            echo "::warning::MIZANIYA_KEYSTORE secret is missing: this is a TEST build signed with a throwaway key, and no release is published. Add the secret, then run again."
+            keytool -genkeypair -keystore "$RUNNER_TEMP/mizaniya.jks" -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 365 \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=Test build" > /dev/null
+            echo "TEST_BUILD=1" >> "$GITHUB_ENV"
+          else
+            printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/mizaniya.jks"
           fi
-          printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/mizaniya.jks"
           keytool -list -keystore "$RUNNER_TEMP/mizaniya.jks" -storepass "$KS_PASS" -alias "$KS_ALIAS" > /dev/null
 
       - name: Create the Android project
@@ -153,10 +156,11 @@ jobs:
       - name: Keep the APK in this run
         uses: actions/upload-artifact@v4
         with:
-          name: mizaniya-apk
+          name: ${{ env.TEST_BUILD == '1' && 'TEST-ONLY-do-not-install' || 'mizaniya-apk' }}
           path: ${{ env.APK }}
 
       - name: Publish it as a release (easy download on the phone)
+        if: env.TEST_BUILD != '1'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
